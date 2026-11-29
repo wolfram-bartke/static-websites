@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Klang-Silhouette</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;
+    font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  canvas#out{position:fixed;inset:0;width:100%;height:100%;display:block}
+  video{display:none}
+  #start{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:24px;z-index:3}
+  #start h1{font-size:clamp(28px,5vw,44px);margin:0 0 8px;font-weight:600}
+  #start p{margin:0 0 24px;color:#aaa;max-width:34em}
+  button{font:inherit;color:#000;background:#fff;border:0;border-radius:999px;padding:12px 28px;
+    min-height:44px;cursor:pointer}
+  button:focus-visible{outline:2px solid #6af;outline-offset:3px}
+  #msg{color:#f88;margin-top:16px;min-height:1.5em}
+  #hud{position:fixed;left:16px;right:16px;bottom:16px;display:flex;gap:16px;align-items:center;
+    flex-wrap:wrap;z-index:2;opacity:0;transition:opacity .4s;font-size:13px;color:#bbb}
+  body.ui #hud{opacity:1}
+  #hud label{display:flex;gap:8px;align-items:center}
+  #hud input{width:120px;accent-color:#fff}
+  .meter{flex:1;min-width:80px;height:6px;background:#222;border-radius:3px;overflow:hidden}
+  #bar,#mbar{height:100%;width:0;background:#fff}
+  #hz{min-width:6em;text-align:right;font-variant-numeric:tabular-nums}
+  @media (prefers-reduced-motion:reduce){#hud{transition:none}}
+</style>
+</head>
+<body class="ui">
+<video id="cam" playsinline muted></video>
+<canvas id="out"></canvas>
+
+<div id="start">
+  <div>
+    <h1>Klang-Silhouette</h1>
+    <p>Kamera erkennt dich als Silhouette. In Ruhe ist sie blau, laute tiefe Töne färben sie rot, laute hohe Töne weiß. Streck eine offene Hand vor der Brust nach vorn: links und rechts erscheinen Farbbögen. Mit der anderen Hand wählst du darin die Farbe des Wasserfalls auf der jeweiligen Seite, von Schwarz oben bis Weiß unten. Beide Hände schnell gleichzeitig auf Schulterhöhe öffnen lässt die Silhouette explodieren. Beide Hände schnell nach oben wischen lässt die Pixel aufsteigen, seitlich wischen bläst sie weg. Beide Hände an die Brust lässt sie weiß leuchten. Eine Hand schnell in eine obere Ecke und dort öffnen schaltet den Wasserfall auf dieser Seite an oder aus. Doppelklick schaltet Vollbild.</p>
+    <button id="go">Kamera und Mikrofon starten</button>
+    <div id="msg"></div>
+  </div>
+</div>
+
+<div id="hud">
+  <label>Empfindlichkeit <input id="sens" type="range" min="0" max="100" value="55"></label>
+  <label>Bewegung <input id="mov" type="range" min="0" max="100" value="50"></label>
+  <label>Pixelgröße <input id="pix" type="range" min="0" max="100" value="55"></label>
+  <span>Bewegung</span><div class="meter"><div id="mbar"></div></div>
+  <span>Ton</span><div class="meter"><div id="bar"></div></div>
+  <span id="hz">– Hz</span>
+  <span id="diag" style="flex-basis:100%"></span>
+</div>
+
+<script type="module">
+import {FilesetResolver, ImageSegmenter, HandLandmarker, PoseLandmarker} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("cam"), out = $("out"), ctx = out.getContext("2d");
+const grid = document.createElement("canvas"), gctx = grid.getContext("2d");
+const hcan = document.createElement("canvas"), hctx = hcan.getContext("2d", {willReadFrequently:true});
+let seg, hands = null, pose = null, multiclass = false;
+let analyser, timeBuf, freqBuf, sampleRate, prev = null, hbuf = null, img = null, lastSeg = 0;
+let lastHands = [], lastHandsTs = 0;
+// Pixel-Partikel und Bewegung
+let motion = 0, lastFrame = 0;
+let th = null, dy = null, vel = null, carry = null, grav = null, rising = null, riseM = null;
+const RISE_START = 0.05;                               // Chance je Bild, dass ein wartender Pixel aufsteigt
+const FULL = 0.52;                                     // Bewegungswert, ab dem die Silhouette komplett ist (= 100 %)
+const lastContact = [0, -1e9, -1e9];                   // letzter Kontakt je Wasserfall (1 = links, 2 = rechts)
+const FALL_DELAY = 2000;                               // ms Pause nach Bewegung, bevor Pixel fallen
+const DISSOLVE_TIME = 2500;                            // ms von voller Silhouette bis alles gefallen ist
+let holdVal = 0, holdTs = 0;   // je Rasterzelle
+const DW = 64, DH = 36;                                // Auflösung für die Bewegungsmessung
+const dcan = document.createElement("canvas"); dcan.width = DW; dcan.height = DH;
+const dctx = dcan.getContext("2d", {willReadFrequently:true});
+const lastGray = new Float32Array(DW * DH); let grayReady = false;
+// Kontakt: ein Wasserfall = halbe Silhouette, beide = volle Silhouette
+const contactLevel = ts => ((ts - lastContact[1] < 300) + (ts - lastContact[2] < 300)) * FULL / 2;
+let cur = null, occ = null, fall = null, ghost = null, ghostA = 0;
+// Wasserfälle: Farbe 1 = gelb (links), 2 = grün (rechts)
+const PAINT_BASE = [null, [255, 215, 0], [40, 215, 70]];  // Ausgangsfarben der Wasserfälle
+const PAINT = [null, [...PAINT_BASE[1]], [...PAINT_BASE[2]]]; // aktuelle Farben, per Hand veränderbar
+// Farbmenü: offene Hand nach vorn -> Farbverlauf-Halbkreise links und rechts um die Schultern,
+// die andere Hand wählt darin die Farbe des Wasserfalls auf dieser Seite
+const MENU_R = 1.75, MENU_W = 0.32;                    // Ringradius und halbe Breite in Schulterbreiten
+const EDGE = 0.12;                                     // oben Übergang zu Schwarz, unten zu Weiß
+const MENU_HOLD = 250;                                // ms, die die Auslöse-Haltung stehen muss
+let trigSince = -1, gestureTs = -1e9, lastSelTs = -1e9, diag = "";
+let menuTs = -1e9, menuA = 0, trigHand = -1, menuGeo = null, sel = [0, -1, -1];
+// Explosion: beide Hände schnell gleichzeitig auf Schulterhöhe öffnen
+const OPEN_FAST = 700;                                 // ms: so kurz vorher müssen beide Hände noch geschlossen gewesen sein
+const EXPLODE_PAUSE = 1500;                            // ms nach der Explosion, bevor sich die Silhouette neu aufbaut
+const lastClosed = {L:-1e9, R:-1e9};
+let explodeAt = null, explodeTs = -1e9, sparks = [];
+// Wisch-Gesten mit beiden Händen: hoch = Pixel steigen nacheinander nach oben weg,
+// links/rechts = Pixel werden in Bewegungsrichtung weggeblasen
+const UP_SCREEN = 0.5;                                 // Hochwischen: nötiger Weg als Anteil der Bildhöhe …
+const UP_BODY = 0.45;                                  // … oder der Silhouettenhöhe, wenn sie fast ganz zu sehen ist
+const SWIPE_SIDE = 0.18;                               // nötiger Weg zur Seite in 0,5 s (Anteil der Bildbreite)
+const SCATTER_PAUSE = 2300;                            // ms Pause nach Hochsteigen/Wegblasen
+let scatterMode = null, pauseLen = EXPLODE_PAUSE;
+const handHist = {L:[], R:[]};
+// Wasserfall an/aus: eine Hand schnell in eine obere Ecke, dort geöffnet
+const wfOn = [false, true, true];                      // 1 = links, 2 = rechts
+const wfToggleTs = [0, -1e9, -1e9];
+const wristHist = {15:[], 16:[]};
+// Beide Hände an die Brust: Silhouette leuchtet weiß
+let glowTs = -1e9, glowEndTs = -1e9, glow = 0, hb = null, hb2 = null;
+// leuchtet, solange beide Hände vor der Brust sind; kurze Erkennungslücken (bis 0,7 s) werden überbrückt
+const GLOW_START_DIST = 0.35;                          // max. Abstand der Hände zum Starten (in Schulterbreiten)
+const glowing = ts => ts - glowTs < 700 && glowEndTs < glowTs;
+const CHARGE_KEEP = 2000;                              // ms nach dem Aufladen, in denen eine Explosion weiß bleibt
+const hue = h => {                                     // Farbton 0…360 -> RGB, volle Sättigung
+  const f = n => { const k = (n + h / 60) % 6; return 255 * (1 - Math.max(0, Math.min(k, 4 - k, 1))); };
+  return [f(5), f(3), f(1)];
+};
+const mix = (a, b, m) => a.map((v, c) => v + (b[c] - v) * m);
+const menuColor = (side, tt) => {                      // oben Schwarz -> Farbtöne -> unten Weiß
+  if (tt < EDGE) return mix([0, 0, 0], hue(0), tt / EDGE);
+  if (tt > 1 - EDGE) return mix(hue(330), [255, 255, 255], (tt - (1 - EDGE)) / EDGE);
+  return hue((tt - EDGE) / (1 - 2 * EDGE) * 330);
+};
+const openPalm = lm => [[8, 6], [12, 10], [16, 14], [20, 18]].every(([tip, pip]) =>
+  Math.hypot(lm[tip].x - lm[0].x, lm[tip].y - lm[0].y) > 1.15 * Math.hypot(lm[pip].x - lm[0].x, lm[pip].y - lm[0].y));
+const FILL_PER_DROP = 6;                               // so viele Pixel färbt ein Tropfen
+const FILL_JITTER = 6;                                 // Unregelmäßigkeit der Ausbreitung
+const DROP_RATE = 0.35;                                // Tropfen je Spalte und Bild
+const PAINT_HOLD = 600;                                // ms ohne Kontakt, bevor die Farbe zu verblassen beginnt
+const FADE_START = 0.03;                               // Chance je Bild, dass ein Pixel zu verblassen beginnt
+const FADE_SPEED = 0.06;                               // wie schnell ein Pixel zurück zu Blau überblendet
+let paint = null, cpaint = null, fpaint = null, dropC = null, dropA = null, dropS = null, splashes = [];
+let visited = null, queue = null, plv = null, ptime = null, stamp = 0, drops = [];
+const GHOST = 0.15;
+const PAINT_GHOST = 0.45;                              // Deckkraft eingefärbter Stellen der transparenten Silhouette
+const HEIGHT_BIAS = 0.35;                              // 0 = rein zufällig, 1 = streng von oben nach unten                                    // Deckkraft der Geister-Silhouette
+const FALL_TINT = 0.8;                                 // Helligkeit fallender Pixel
+
+// Knochen der Hand (MediaPipe-Indizes) und Handfläche
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+const PALM = [0,1,5,9,13,17];
+const SEG_MS = 50;                       // Segmentierung max. 20x pro Sekunde
+
+// Farbzustand (geglättet)
+const BASE = {r:40, g:90, b:255};                    // Grundfarbe in Ruhe: blau
+const col = {...BASE};
+let level = 0, centroid = 0;
+
+$("go").onclick = async () => {
+  $("msg").textContent = "Lade Modell …";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:"user", width:{ideal:1280}, height:{ideal:720}},
+      audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 4096;
+    analyser.smoothingTimeConstant = 0.6;
+    src.connect(analyser);
+    sampleRate = ac.sampleRate;
+    timeBuf = new Float32Array(analyser.fftSize);
+    freqBuf = new Float32Array(analyser.frequencyBinCount);
+
+    const files = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const M = "https://storage.googleapis.com/mediapipe-models/";
+    const withDelegate = async (Cls, o) => {
+      try { return await Cls.createFromOptions(files, {...o, baseOptions:{...o.baseOptions, delegate:"GPU"}}); }
+      catch { return await Cls.createFromOptions(files, {...o, baseOptions:{...o.baseOptions, delegate:"CPU"}}); }
+    };
+    // Mehrklassen-Modell: erkennt Haut (Arme, Hände) deutlich besser als das einfache Selfie-Modell
+    try {
+      seg = await withDelegate(ImageSegmenter, {
+        baseOptions:{modelAssetPath:M + "image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"},
+        runningMode:"VIDEO", outputConfidenceMasks:true, outputCategoryMask:false});
+      multiclass = true;
+    } catch {
+      seg = await withDelegate(ImageSegmenter, {
+        baseOptions:{modelAssetPath:M + "image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"},
+        runningMode:"VIDEO", outputConfidenceMasks:true, outputCategoryMask:false});
+    }
+    // Zusätzlich: Hand-Landmarken (21 Punkte je Hand)
+    try {
+      hands = await withDelegate(HandLandmarker, {
+        baseOptions:{modelAssetPath:M + "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"},
+        runningMode:"VIDEO", numHands:2,
+        minHandDetectionConfidence:0.4, minHandPresenceConfidence:0.4, minTrackingConfidence:0.4});
+    } catch { hands = null; }
+    // Körperhaltung (nur Schultern) für Lage und Größe des Farbmenüs
+    try {
+      pose = await withDelegate(PoseLandmarker, {
+        baseOptions:{modelAssetPath:M + "pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"},
+        runningMode:"VIDEO", numPoses:1});
+    } catch { pose = null; }
+
+    $("start").remove();
+    resize();
+    hideUiSoon();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    $("msg").textContent = "Fehler: " + (e.message || e) +
+      ". Die Seite braucht HTTPS oder localhost und Zugriff auf Kamera und Mikrofon.";
+  }
+};
+
+function resize(){
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  out.width = innerWidth * dpr; out.height = innerHeight * dpr;
+}
+addEventListener("resize", resize);
+
+// UI ein-/ausblenden
+let uiTimer;
+function hideUiSoon(){ clearTimeout(uiTimer); uiTimer = setTimeout(()=>document.body.classList.remove("ui"), 2500); }
+addEventListener("pointermove", ()=>{ document.body.classList.add("ui"); hideUiSoon(); });
+addEventListener("dblclick", ()=>{
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.().catch(()=>{});
+});
+
+// ---------- Audio-Analyse ----------
+const LOW = 150, HIGH = 2500;          // Hz: rot … blau
+function analyse(){
+  analyser.getFloatTimeDomainData(timeBuf);
+  let s = 0;
+  for (let i = 0; i < timeBuf.length; i++) s += timeBuf[i] * timeBuf[i];
+  const rms = Math.sqrt(s / timeBuf.length);
+  const db = 20 * Math.log10(rms + 1e-9);
+
+  // Empfindlichkeit verschiebt die Schwelle: ab wann gilt es als "laut"
+  const sens = $("sens").value / 100;
+  const floor = -55 + (1 - sens) * 25;  // Ruhe-Schwelle
+  const top = floor + 30;               // volle Färbung
+  const lv = Math.min(1, Math.max(0, (db - floor) / (top - floor)));
+  level += (lv - level) * (lv > level ? 0.35 : 0.08);
+
+  // Spektraler Schwerpunkt (60 Hz – 8 kHz) als Tonhöhen-Maß
+  analyser.getFloatFrequencyData(freqBuf);
+  const binHz = sampleRate / analyser.fftSize;
+  let num = 0, den = 0;
+  const a = Math.floor(60 / binHz), b = Math.min(freqBuf.length, Math.ceil(8000 / binHz));
+  for (let i = a; i < b; i++) {
+    const m = Math.pow(10, freqBuf[i] / 20);
+    const p = m * m;
+    num += p * i * binHz; den += p;
+  }
+  if (den > 0 && lv > 0.05) {
+    const c = num / den;
+    centroid = centroid ? centroid + (c - centroid) * 0.2 : c;
+  }
+}
+
+function targetColor(){
+  // t: 0 = tief (rot), 1 = hoch (blau), logarithmisch
+  const c = Math.max(LOW, Math.min(HIGH, centroid || 800));
+  let t = Math.log(c / LOW) / Math.log(HIGH / LOW);
+  t = t * t * (3 - 2 * t);              // Smoothstep: eindeutigere Entscheidung
+  const hot = {r:255, g:30 * (1 - t) + 255 * t, b:30 * (1 - t) + 255 * t};   // rot … weiß
+  const k = level;
+  return {r:BASE.r + (hot.r - BASE.r) * k, g:BASE.g + (hot.g - BASE.g) * k, b:BASE.b + (hot.b - BASE.b) * k};
+}
+
+// ---------- Render-Schleife ----------
+function loop(){
+  requestAnimationFrame(loop);
+  if (video.readyState < 2) return;
+
+  analyse();
+  const tc = targetColor();
+  col.r += (tc.r - col.r) * 0.25; col.g += (tc.g - col.g) * 0.25; col.b += (tc.b - col.b) * 0.25;
+
+  $("bar").style.width = (level * 100).toFixed(0) + "%";
+  $("bar").style.background = `rgb(${col.r|0},${col.g|0},${col.b|0})`;
+  $("mbar").style.width = (Math.min(1, motion / FULL) * 100).toFixed(0) + "%";   // 100 % = volle Silhouette
+  $("diag").textContent = diag;
+  $("hz").textContent = centroid ? Math.round(centroid) + " Hz" : "– Hz";
+
+  // Raster: Spaltenzahl aus Regler (grob = wenige Spalten), Zeilen nach Bildschirmformat
+  const W = out.width, H = out.height;
+  const cols = Math.round(256 - ($("pix").value / 100) * 208); // 256 … 48 Spalten
+  const rows = Math.max(1, Math.round(cols * H / W));
+  if (grid.width !== cols || grid.height !== rows || !prev) {
+    grid.width = cols; grid.height = rows;
+    const n = cols * rows;
+    img = gctx.createImageData(cols, rows); prev = new Float32Array(n);
+    hcan.width = cols; hcan.height = rows; hbuf = new Float32Array(n);
+    cur = new Float32Array(n);
+    occ = new Uint8Array(n); fall = new Uint8Array(n); ghost = new Uint8Array(n);
+    paint = new Uint8Array(n); cpaint = new Uint8Array(n); fpaint = new Uint8Array(n);
+    dropC = new Uint8Array(n); dropA = new Uint8Array(n); dropS = new Float32Array(n); splashes = [];
+    visited = new Uint32Array(n); queue = new Int32Array(n);
+    plv = new Float32Array(n); ptime = new Float64Array(n); drops = [];
+    // Schwelle je Zelle: gleichmäßig verteilt (Gesamtzahl unverändert), aber die Reihenfolge ist
+    // zur Höhe hin verschoben: Mischung aus Höhe und Zufall, danach nach Rang auf 0.02 … 0.5 verteilt
+    {
+      const score = Array.from({length:n}, (_, i) => ({i, s:HEIGHT_BIAS * (1 - Math.floor(i / cols) / rows) + (1 - HEIGHT_BIAS) * Math.random()}));
+      score.sort((a, b) => a.s - b.s);
+      th = new Float32Array(n);
+      score.forEach((e, rank) => th[e.i] = 0.02 + 0.48 * (rank + .5) / n);
+    }
+    dy = new Float32Array(n); vel = new Float32Array(n);
+    grav = new Float32Array(n).map(() => 0.003 + Math.random() * 0.005); carry = new Int8Array(n).fill(-1);
+    rising = new Uint8Array(n); riseM = new Float32Array(n).map(() => 0.4 + Math.random() * 1.2);
+  }
+  const isOn = i => prev[i] > 0.5 || hbuf[i] > 0.4;
+
+  // Videobild -> Raster (cover, gespiegelt); gilt für Maske und Hand-Landmarken
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const vsc = Math.max(cols / vw, rows / vh);
+  const toGrid = p => [cols - ((p.x * vw - (vw - cols / vsc) / 2) * vsc),
+                       (p.y * vh - (vh - rows / vsc) / 2) * vsc];
+
+  // ---------- Erkennung (gedrosselt) ----------
+  const ts = performance.now();
+  if (ts - lastSeg >= SEG_MS) {
+    lastSeg = ts;
+    const res = seg.segmentForVideo(video, ts);
+    const cm = res.confidenceMasks && res.confidenceMasks[0];
+    if (cm) {
+      // Mehrklassen-Modell: Kanal 0 = Hintergrund, Person = 1 - Hintergrund
+      const w = cm.width, h = cm.height, raw = cm.getAsFloat32Array();
+      const conf = multiclass ? raw.map(v => 1 - v) : raw;
+      // Maske "cover" auf das Raster abbilden, gespiegelt, je Zelle Mittelwert aus 3x3 Stichproben
+      const sc = Math.max(cols / w, rows / h);
+      const ox = (w - cols / sc) / 2, oy = (h - rows / sc) / 2, cell = 1 / sc;
+      for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+        let s = 0;
+        for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 3; sx++) {
+          const mx = Math.min(w - 1, Math.max(0, (ox + (cols - 1 - x + (sx + .5) / 3) * cell) | 0));
+          const my = Math.min(h - 1, Math.max(0, (oy + (y + (sy + .5) / 3) * cell) | 0));
+          s += conf[my * w + mx];
+        }
+        const i = y * cols + x;
+        cur[i] = s / 9;
+        prev[i] = prev[i] * 0.35 + cur[i] * 0.65;   // gegen Flackern
+      }
+    }
+    res.close?.();
+
+    // Hände: Landmarken als Knochen-Linien plus gefüllte Handfläche ins Raster zeichnen
+    if (hands) {
+      const hr = hands.detectForVideo(video, ts);
+      if (hr.landmarks && hr.landmarks.length) { lastHands = hr.landmarks; lastHandsTs = ts; }
+      else if (ts - lastHandsTs > 200) lastHands = [];   // kurze Aussetzer überbrücken
+    }
+    // Menü-Auslöser: offene Hand, grob auf der Mittelachse des Körpers und auf Brusthöhe
+    // geschlossene (nicht offene) Hände je Bildseite merken -> erkennt schnelles Öffnen
+    // Seite relativ zur Körpermitte (nicht Bildmitte); bei zwei Händen einfach links/rechts voneinander
+    {
+      const mid = menuGeo ? (menuGeo.lx + menuGeo.rx) / 2 : cols / 2;
+      const hx = lastHands.map(lm => toGrid(lm[9])[0]);
+      lastHands.forEach((lm, h) => {
+        if (openPalm(lm)) return;
+        const side = lastHands.length === 2 ? (hx[h] <= hx[1 - h] ? "L" : "R") : (hx[h] < mid ? "L" : "R");
+        lastClosed[side] = ts;
+      });
+    }
+    // Körperhaltung einmal pro Durchlauf (nur wenn Hände da sind oder Bewegung herrscht)
+    let poseL = null;
+    if (pose) {
+      const pr = pose.detectForVideo(video, ts);
+      poseL = pr.landmarks && pr.landmarks[0] || null;
+    }
+    // Ecken-Geste: Handgelenk kam in den letzten 0,6 s schnell in eine obere Ecke, Hand ist dort offen
+    for (const wi of [15, 16]) {
+      const h = wristHist[wi];
+      if (poseL && (poseL[wi].visibility ?? 1) > 0.3) { const [x, y] = toGrid(poseL[wi]); h.push({ts, x, y}); }
+      while (h.length && ts - h[0].ts > 600) h.shift();
+      if (h.length < 3) continue;
+      const b = h[h.length - 1];
+      const corner = b.y < rows * 0.28 ? (b.x < cols * 0.22 ? 1 : b.x > cols * 0.78 ? 2 : 0) : 0;
+      if (!corner || ts - wfToggleTs[corner] < 1500) continue;
+      const travel = Math.max(...h.map(p => Math.hypot((b.x - p.x) / cols, (b.y - p.y) / rows)));
+      if (travel < 0.3) continue;                            // zu langsam / zu kurzer Weg
+      const open = lastHands.some(lm => { const [hx, hy] = toGrid(lm[0]);
+        return Math.hypot(hx - b.x, hy - b.y) < cols * 0.08 && openPalm(lm); });
+      if (!open) continue;
+      wfOn[corner] = !wfOn[corner]; wfToggleTs[corner] = ts; h.length = 0;
+    }
+    // Wisch-Gesten: Handgelenke aus der Körpererkennung (robuster bei schneller Bewegung),
+    // sonst Handmitten aus der Handerkennung. Gemessen wird der Weg der letzten 0,5 s.
+    let W2 = null;
+    // Körpererkennung: Handgelenke nach Körperseite fest zugeordnet (bleibt auch übereinander stabil)
+    if (poseL && (poseL[15].visibility ?? 1) > 0.3 && (poseL[16].visibility ?? 1) > 0.3) W2 = [toGrid(poseL[15]), toGrid(poseL[16])];
+    else if (lastHands.length === 2) W2 = lastHands.map(lm => toGrid(lm[9])).sort((p, q) => p[0] - q[0]);
+    if (W2) {
+      handHist.L.push({ts, x:W2[0][0], y:W2[0][1]}); handHist.R.push({ts, x:W2[1][0], y:W2[1][1]});
+    }
+    for (const k of ["L", "R"]) while (handHist[k].length && ts - handHist[k][0].ts > 1200) handHist[k].shift();
+    const way = (k, win) => { const h = handHist[k].filter(p => ts - p.ts <= win); if (h.length < 3) return null;
+      let best = null;                                      // größter Weg von einem früheren Punkt zum neuesten
+      const b = h[h.length - 1];
+      for (const p of h) { const v = [(b.x - p.x) / cols, (b.y - p.y) / rows]; if (!best || Math.hypot(...v) > Math.hypot(...best)) best = v; }
+      return best; };
+    const wL = way("L", 500), wR = way("R", 500), uL = way("L", 1200), uR = way("R", 1200);
+    // beide Arme schnell in Bewegung (Wisch-Geste im Gange): Farbmenü kurz nicht öffnen
+    const fL = way("L", 300), fR = way("R", 300);
+    if (fL && fR && Math.hypot(...fL) > 0.15 && Math.hypot(...fR) > 0.15) gestureTs = ts;
+    // Hochwischen: Weg über UP_SCREEN der Bildhöhe, oder UP_BODY der Silhouettenhöhe, wenn sie fast ganz zu sehen ist
+    let top = rows, bot = -1;
+    for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) if (prev[i] > 0.5) { if (y < top) top = y; bot = y; }
+    const silH = bot - top + 1, whole = bot >= 0 && top > rows * 0.02 && bot < rows * 0.97;
+    const needUp = whole ? Math.min(UP_SCREEN, UP_BODY * silH / rows) : UP_SCREEN;
+    if (wL && wR && uL && uR && ts - explodeTs > 2500 && !explodeAt) {
+      const up = [uL, uR].every(([dx, dy]) => dy < -needUp && Math.abs(dx * cols) < Math.abs(dy * rows) * 0.9);
+      // Wegblasen nur mit übereinander liegenden Händen (waagerecht nah beieinander, senkrecht versetzt)
+      const hl = handHist.L, hr = handHist.R;
+      const stacked = hl.length && hr.length && [0.5, 1].every(f => {
+        const a = hl[Math.floor((hl.length - 1) * f)], b = hr[Math.floor((hr.length - 1) * f)];
+        return Math.abs(a.x - b.x) < cols * 0.1 && Math.abs(a.y - b.y) > rows * 0.06;
+      });
+      const right = stacked && [wL, wR].every(([dx, dy]) => dx > SWIPE_SIDE && Math.abs(dy * rows) < Math.abs(dx * cols) * 0.9);
+      const left = stacked && [wL, wR].every(([dx, dy]) => dx < -SWIPE_SIDE && Math.abs(dy * rows) < Math.abs(dx * cols) * 0.9);
+      if (up || right || left) { scatterMode = up ? "up" : right ? "right" : "left"; handHist.L = []; handHist.R = []; }
+    }
+    const cands = [];
+    lastHands.forEach((lm, h) => { if (openPalm(lm)) cands.push(h); });
+    if (!cands.length) trigSince = -1;
+    if (cands.length || lastHands.length === 2 || poseL) {
+      let geo = null;
+      {
+        const L = poseL;
+        if (L) {
+          const a = toGrid(L[11]), b = toGrid(L[12]);
+          const [l, r] = a[0] < b[0] ? [a, b] : [b, a];
+          geo = {lx:l[0], ly:l[1], rx:r[0], ry:r[1], sw:Math.max(2, Math.hypot(r[0] - l[0], r[1] - l[1]))};
+        }
+      }
+      if (!geo) {                                          // Ersatz: aus der Silhouette schätzen
+        let sx = 0, cnt = 0, top = rows;
+        for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++)
+          if (prev[i] > 0.5) { sx += x; cnt++; if (y < top) top = y; }
+        if (cnt) {
+          const cx = sx / cnt, sw = cols * 0.16, sy = top + (rows - top) * 0.22;
+          geo = {lx:cx - sw / 2, ly:sy, rx:cx + sw / 2, ry:sy, sw};
+        }
+      }
+      // Leuchten: beide Handmitten nah an der Brustmitte
+      let chest = false;
+      // Punkte für die Brust-Prüfung: Handmitten, oder Handgelenke aus der Körpererkennung, wenn die Hände
+      // gerade nicht erkannt werden (z. B. bei Bewegung) -> Leuchten bricht nicht durch Erkennungslücken ab
+      let CP = null;
+      if (lastHands.length === 2) CP = lastHands.map(lm => toGrid(lm[9]));
+      else if (poseL && (poseL[15].visibility ?? 1) > 0.3 && (poseL[16].visibility ?? 1) > 0.3) CP = [toGrid(poseL[15]), toGrid(poseL[16])];
+      if (geo && CP && ts - lastSelTs > 800) {           // nur gesperrt, solange gerade eine Farbe gewählt wird
+        const cx = (geo.lx + geo.rx) / 2, sy = (geo.ly + geo.ry) / 2;
+        chest = CP.every(([hx, hy]) => Math.abs(hx - cx) < 0.6 * geo.sw && hy - sy > 0 && hy - sy < 1.4 * geo.sw);
+        // Start nur mit Händen sehr nah beieinander; läuft es schon, reicht "vor der Brust"
+        if (chest && !glowing(ts) && Math.hypot(CP[0][0] - CP[1][0], CP[0][1] - CP[1][1]) > GLOW_START_DIST * geo.sw) chest = false;
+        if (chest) { glowTs = ts; menuTs = -1e9; }        // Leuchten hat Vorrang vor dem Farbmenü
+        else glowEndTs = ts;                              // Hände sicher woanders: Leuchten endet
+      }
+      let trig = -1, best = 1e9;
+      if (geo) for (const h of cands) {
+        const [hx, hy] = toGrid(lastHands[h][9]);         // Handmitte
+        const cx = (geo.lx + geo.rx) / 2, sy = (geo.ly + geo.ry) / 2;
+        const dx = Math.abs(hx - cx) / geo.sw, dy = (hy - sy) / geo.sw;
+        // Brustbereich: höchstens ~0.6 Schulterbreiten neben der Mitte, von knapp über bis gut unter der Schulterlinie
+        if (dx < 0.6 && dy > -0.3 && dy < 1.3 && dx < best) { best = dx; trig = h; }
+      }
+      // Explosion: zwei offene Hände links und rechts der Mitte auf Schulterhöhe, beide gerade erst geöffnet
+      if (geo && cands.length < 2) diag = `Offene Hände: ${cands.length} von 2`;
+      if (geo && cands.length >= 2 && ts - explodeTs > 2500) {
+        const cx = (geo.lx + geo.rx) / 2, sy = (geo.ly + geo.ry) / 2;
+        const P = cands.map(h => toGrid(lastHands[h][9]));
+        const atShoulder = P.every(([, hy]) => hy - sy > -1.5 * geo.sw && hy - sy < 0.7 * geo.sw);   // Schulterhöhe bis gut darüber
+        const spread = P.some(([hx]) => hx < cx) && P.some(([hx]) => hx > cx) && Math.abs(P[0][0] - P[1][0]) > 0.8 * geo.sw
+          && Math.abs(P[0][1] - P[1][1]) < 0.8 * geo.sw     // beide Hände auf gleicher Höhe
+          && Math.abs(P[0][0] - P[1][0]) < 3.0 * geo.sw     // nicht mit ausgestreckten Armen:
+          && P.every(([hx]) => Math.abs(hx - cx) < 1.7 * geo.sw);   // Hände bleiben nah an den Schultern
+        const fast = ts - lastClosed.L < OPEN_FAST && ts - lastClosed.R < OPEN_FAST;
+        diag = `Explosion: Höhe ${atShoulder ? "ok" : "–"}, Abstand ${spread ? "ok" : "–"}, schnell geöffnet ${fast ? "ok" : "–"}`;
+        if (atShoulder && spread && fast) {
+          explodeAt = [cx, sy + 0.5 * geo.sw]; trig = -1;   // Explosion statt Farbmenü
+        }
+      }
+      if (chest) trig = -1;                              // Hände an der Brust öffnen kein Menü
+      // keine Farbauswahl während Gesten-Animationen (Explosion, Aufsteigen, Wegblasen, Leuchten)
+      const animating = sparks.length > 0 || ts - explodeTs < pauseLen || glowing(ts);
+      if (animating) { trig = -1; menuTs = -1e9; }
+      // Hände auf gleicher Höhe (z. B. beim seitlichen Wischen): Menü nicht öffnen.
+      // Ist es schon offen, gilt die Sperre nicht, damit man auch auf Brusthöhe wählen kann.
+      const menuOpen = ts - menuTs < 600;
+      if (trig >= 0 && !menuOpen && ts - gestureTs < 300) trig = -1;   // gerade schnelle Gestenbewegung
+      if (trig >= 0 && !menuOpen && lastHands.length === 2 && geo) {
+        const [, y1] = toGrid(lastHands[0][9]), [, y2] = toGrid(lastHands[1][9]);
+        if (Math.abs(y1 - y2) < 0.6 * geo.sw) trig = -1;
+      }
+      // Menü erst, wenn die Geste kurz stabil gehalten wird
+      if (trig >= 0) { if (trigSince < 0) trigSince = ts; if (!menuOpen && ts - trigSince < MENU_HOLD) trig = -1; }
+      else trigSince = -1;
+      if (trig >= 0) {
+        menuTs = ts; trigHand = trig;
+        if (!menuGeo) menuGeo = geo;
+        else for (const key in geo) menuGeo[key] += (geo[key] - menuGeo[key]) * 0.3;   // ruhig nachführen
+      }
+    }
+    hctx.clearRect(0, 0, cols, rows);
+    hctx.fillStyle = hctx.strokeStyle = "#fff";
+    hctx.lineCap = hctx.lineJoin = "round";
+    for (const lm of lastHands) {
+      const P = lm.map(toGrid);
+      const size = Math.hypot(P[0][0] - P[9][0], P[0][1] - P[9][1]);   // Handgelenk bis Mittelfinger
+      hctx.lineWidth = Math.max(1.2, size * 0.32);
+      hctx.beginPath();
+      for (const [a, b] of BONES) { hctx.moveTo(...P[a]); hctx.lineTo(...P[b]); }
+      hctx.stroke();
+      hctx.beginPath();
+      PALM.forEach((k, n) => n ? hctx.lineTo(...P[k]) : hctx.moveTo(...P[k]));
+      hctx.closePath(); hctx.fill();
+    }
+    const hd = hctx.getImageData(0, 0, cols, rows).data;
+    for (let i = 0; i < hbuf.length; i++) hbuf[i] = hd[i * 4 + 3] / 255;
+
+    // Gesamtbewegung: Differenz zweier Kamerabilder über den ganzen Bildausschnitt
+    // (kleines Graustufenbild, damit es billig bleibt)
+    dctx.drawImage(video, 0, 0, DW, DH);
+    const px = dctx.getImageData(0, 0, DW, DH).data;
+    let energy = 0;
+    for (let i = 0, j = 0; i < DW * DH; i++, j += 4) {
+      const gr = px[j] * 0.3 + px[j + 1] * 0.59 + px[j + 2] * 0.11;
+      const diff = Math.abs(gr - lastGray[i]);
+      if (diff > 12) energy += Math.min(1, (diff - 12) / 40);   // Kamerarauschen ignorieren
+      lastGray[i] = gr;
+    }
+    energy /= DW * DH;                                            // 0 … 1: Anteil bewegter Bildfläche
+    const scale = 0.12 - ($("mov").value / 100) * 0.10;           // Empfindlichkeit: 0.12 … 0.02
+    let mRaw = grayReady ? Math.min(1, energy / scale) : 0;
+    mRaw = Math.max(mRaw, contactLevel(ts));
+    if (glowing(ts)) mRaw = 1;                              // weißes Leuchten zählt als volle Bewegung
+    grayReady = true;
+    motion += (mRaw - motion) * (mRaw > motion ? 0.3 : 0.06);     // weich rauf und runter
+  }
+
+  // ---------- Ganzer Bildschirm als Pixelraster ----------
+  // Jede Zelle hat eine eigene, zufällige Bewegungsschwelle. Liegt die Bewegung darunter,
+  // löst sich die Zelle und sinkt langsam zu Boden; liegt sie darüber, steigt sie zurück.
+  // Sichtbar sind nur Zellen, die zur Silhouette gehören.
+  const dt = Math.min(2, (ts - lastFrame) / 16.7 || 1); lastFrame = ts;
+  const k = motion;
+  // Haltezeit: nach Bewegung 2 s warten, erst dann darf der Wert fürs Fallen sinken (weich)
+  // Neue Bewegung hebt den Wert sofort an. Danach Pause, dann sinkt er gleichmäßig (linear) bis 0,
+  // unabhängig von Restrauschen: die Silhouette löst sich mit konstantem Tempo auf.
+  // auf 0.52 begrenzt (höchste Pixelschwelle), sonst gäbe es nach starker Bewegung eine Leerlaufphase
+  // Wasserfall-Kontakt: einer = 50 %, beide = 100 % (keine Auflösung, solange Kontakt besteht)
+  const cl = contactLevel(ts);
+  const exploding = ts - explodeTs < pauseLen;
+  if (exploding) { holdVal = 0; holdTs = ts - FALL_DELAY; }
+  else if (cl > 0) { holdVal = Math.max(holdVal, cl); holdTs = ts; }
+  if (!exploding && glowing(ts)) { holdVal = FULL; holdTs = ts; }   // beim Leuchten bleibt die Silhouette voll
+  if (!exploding && k > holdVal + 0.03 && holdVal < FULL) { holdVal = Math.min(FULL, k); holdTs = ts; }
+  else if (!exploding && k > FULL && holdVal >= FULL) holdTs = ts;  // anhaltend starke Bewegung hält die Pause offen
+  else if (ts - holdTs > FALL_DELAY) holdVal = Math.max(0, holdVal - 0.5 * dt * 16.7 / DISSOLVE_TIME);
+  const kf = holdVal;
+  const fadeBoost = 1 + 4 * k;                     // viel Bewegung lässt die Farbe bis zu 5x schneller verblassen
+  const rs = rows / 40;                             // Geschwindigkeiten an Rasterhöhe anpassen (gleiches Tempo am Bildschirm)
+  const up = (0.25 + 1.2 * k) * dt * rs;           // Rückkehr-Tempo wächst mit Bewegung
+  // 0 = nicht Silhouette, 1 = äußerer Rand der Silhouette (50 %), 2 = Innenfläche (100 %)
+  const look = (i, x, y) => !isOn(i) ? 0 :
+    ((x > 0 && !isOn(i - 1)) || (x < cols - 1 && !isOn(i + 1)) ||
+     (y > 0 && !isOn(i - cols)) || (y < rows - 1 && !isOn(i + cols))) ? 1 : 2;
+  if (explodeAt || scatterMode) {
+    // alle sichtbaren Silhouetten-Pixel werden zu Funken:
+    // explode = vom Brustpunkt weg nach außen, up = nacheinander nach oben, left/right = weggeblasen
+    const mode = explodeAt ? "explode" : scatterMode;
+    const [ex, ey] = explodeAt || [0, 0];
+    explodeAt = null; scatterMode = null; explodeTs = ts;
+    // vorher an der Brust "aufgeladen" (Leuchten bis vor kurzem aktiv): Explosion in Weiß
+    const charged = mode === "explode" && ts - glowTs < CHARGE_KEEP;
+    pauseLen = mode === "explode" ? EXPLODE_PAUSE : SCATTER_PAUSE;
+    for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+      let c = null, a = 255;
+      if (fall[i]) { const P = fpaint[i] ? PAINT[fpaint[i]] : [col.r, col.g, col.b]; c = P.map(v => v * FALL_TINT); a = fall[i] === 1 ? 128 : 255; }
+      else if (occ[i]) { c = paint[i] ? mix([col.r, col.g, col.b], PAINT[paint[i]], plv[i]) : [col.r, col.g, col.b]; a = occ[i] === 1 ? 128 : 255; }
+      if (!c) continue;
+      if (charged) { c = [255, 255, 255]; a = Math.max(a, 200); }
+      if (mode === "explode") {
+        const ang = Math.atan2(y - ey, x - ex) + (Math.random() - .5) * 0.6;
+        const sp = (1.2 + Math.random() * 2.8) * rs;
+        sparks.push({x, y, vx:Math.cos(ang) * sp, vy:Math.sin(ang) * sp - (0.5 + Math.random()) * rs,
+                     ax:0, ay:0.06 * rs, start:ts, land:true, c, a, life:1, landed:false});
+      } else if (mode === "up") {
+        // oben zuerst, mit Zufall; beschleunigt nach oben
+        const delay = ((y / rows) * 0.6 + Math.random() * 0.6) * 1000;
+        sparks.push({x, y, vx:0, vy:0, ax:(Math.random() - .5) * 0.004 * rs, ay:-(0.012 + Math.random() * 0.02) * rs,
+                     start:ts + delay, land:false, c, a, life:1, landed:false});
+      } else {
+        // die zur Windseite zuerst, mit Zufall; beschleunigt in Wischrichtung, leicht flatternd
+        const dir = mode === "right" ? 1 : -1, side = dir > 0 ? x / cols : 1 - x / cols;
+        const delay = (side * 0.5 + Math.random() * 0.5) * 1000;
+        sparks.push({x, y, vx:0, vy:0, ax:dir * (0.02 + Math.random() * 0.04) * rs, ay:(Math.random() - .6) * 0.012 * rs,
+                     start:ts + delay, land:false, c, a, life:1, landed:false});
+      }
+    }
+    // Zellen leeren: alles gilt als unsichtbar am Boden, baut sich danach normal wieder auf
+    for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+      dy[i] = rows - 1 - y; vel[i] = 0; carry[i] = 0; rising[i] = 0; cpaint[i] = 0; paint[i] = 0;
+    }
+  }
+  occ.fill(0); fall.fill(0); fpaint.fill(0);
+  let total = 0, landed = 0;
+  for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+    const maxDy = rows - 1 - y;
+    if (kf < th[i] - 0.02 && maxDy > 0) {           // fallen (kleine Hysterese gegen Zappeln)
+      if (carry[i] < 0) { carry[i] = look(i, x, y); cpaint[i] = paint[i]; } // Zustand und Farbe mitnehmen (Zelle behält ihre Farbe)
+      vel[i] = Math.min(1.2 * rs, vel[i] + grav[i] * rs * dt); // beschleunigter Fall, je Pixel leicht verschieden
+      dy[i] = Math.min(maxDy, dy[i] + vel[i] * dt);
+      if (dy[i] === maxDy) vel[i] = 0;
+      rising[i] = 0;
+    } else if (kf > th[i] + 0.02 && dy[i] > 0) {    // zurücksteigen
+      // nicht alle zugleich: jeder Pixel startet mit zufälliger Verzögerung und eigenem Tempo
+      if (!rising[i] && Math.random() < RISE_START * (1 + 3 * kf) * dt) rising[i] = 1;
+      if (rising[i]) {
+        vel[i] = 0;
+        dy[i] = Math.max(0, dy[i] - up * riseM[i]);
+        carry[i] = -1; cpaint[i] = 0;               // beim Aufsteigen zählt nur die aktuelle Silhouette
+        if (dy[i] === 0) rising[i] = 0;
+      }
+    }
+    const v = carry[i] < 0 ? look(i, x, y) : carry[i];
+    ghost[i] = look(i, x, y);
+    if (v) {
+      total++;
+      if (dy[i] >= maxDy) landed++;                 // unterste Zeile zählt als gelandet
+      if (dy[i] > 0) {                          // fallende Pixel: eigene Ebene im Vordergrund
+        const o = Math.min(rows - 1, Math.round(y + dy[i])) * cols + x;
+        if (v >= fall[o]) { fall[o] = v; fpaint[o] = cpaint[i]; }
+      } else occ[i] = v;
+    }
+    if (!ghost[i]) paint[i] = 0;                    // Silhouette hat die Zelle verlassen: Farbe weg
+    // ohne Kontakt zum Wasserfall: zufällig nach und nach zurück zu Blau überblenden
+    if (paint[i] && ts - ptime[i] > PAINT_HOLD) {
+      if (plv[i] < 1 || Math.random() < FADE_START * fadeBoost * dt) plv[i] -= FADE_SPEED * fadeBoost * dt;
+      if (plv[i] <= 0) { paint[i] = 0; plv[i] = 0; }
+    }
+  }
+
+  // ---------- Wasserfälle ----------
+  const wf = Math.max(2, Math.round(cols * 0.03));            // Breite in Spalten
+  const lx = Math.round(cols * 0.08), rx = cols - 1 - lx - (wf - 1);
+
+  // ---------- Farbmenü ----------
+  const menuOn = ts - menuTs < 600 && menuGeo;
+  menuA += ((menuOn ? 1 : 0) - menuA) * 0.15 * dt;
+  // Position im Ring -> [Seite, t 0…1 von oben nach unten] oder null
+  const ringAt = (x, y, loose) => {
+    if (!menuGeo) return null;
+    const g = menuGeo, lo = MENU_R - MENU_W * (loose ? 1.6 : 1), hi = MENU_R + MENU_W * (loose ? 1.6 : 1);
+    for (const side of [1, 2]) {
+      const dx = x - (side === 1 ? g.lx : g.rx), dy = y - (side === 1 ? g.ly : g.ry), rr = Math.hypot(dx, dy) / g.sw;
+      if (rr < lo || rr > hi) continue;
+      const out = side === 1 ? -dx : dx;               // nur die äußere Hälfte
+      if (out < 0) continue;
+      return [side, Math.atan2(out, -dy) / Math.PI];
+    }
+    return null;
+  };
+  sel = [0, -1, -1];
+  if (menuOn) lastHands.forEach((lm, h) => {
+    if (h === trigHand) return;                        // die auslösende Hand wählt nicht
+    for (const k of [8, 12, 9]) {                      // Zeigefinger, Mittelfinger, Handmitte
+      const [gx, gy] = toGrid(lm[k]), hit = ringAt(gx, gy, true);
+      if (!hit) continue;
+      const [side, tt] = hit;
+      sel[side] = tt; lastSelTs = ts;
+      wfOn[side] = true;                               // Farbwahl startet den Wasserfall dieser Seite wieder
+      const target = menuColor(side, tt);
+      for (let c = 0; c < 3; c++) PAINT[side][c] += (target[c] - PAINT[side][c]) * Math.min(1, 0.3 * dt);
+      break;
+    }
+  });
+  // Natürlicher Fluss: Dichte schwankt langsam je Spalte, Ränder dünner als die Mitte,
+  // Tropfen mit eigener Helligkeit, Startgeschwindigkeit, Beschleunigung und leichter Seitendrift
+  const spawn = (x0, side) => {
+    for (let c = 0; c < wf; c++) {
+      const m = (c + .5) / wf - .5;                                   // -0.5 … 0.5 über die Breite
+      const taper = 1 - Math.abs(m) * 1.1;
+      const flow = 0.55 + 0.45 * Math.sin(ts * 0.0017 + c * 1.9 + side * 4) * Math.sin(ts * 0.00063 + c * 0.7 + side);
+      if (Math.random() < DROP_RATE * 1.3 * taper * Math.max(0.15, flow) * dt) {
+        drops.push({x:x0 + c + (Math.random() - .5) * 0.6, y:-1 - Math.random() * 2, c:side, pass:false,
+          v:(0.15 + Math.random() * 0.35) * rs, acc:(0.02 + Math.random() * 0.02) * rs, vmax:(0.75 + Math.random() * 0.45) * rs,
+          vx:m * 0.02 * rs + (Math.random() - .5) * 0.01 * rs, shade:0.7 + Math.random() * 0.45});
+      }
+    }
+  };
+  if (wfOn[1]) spawn(lx, 1);
+  if (wfOn[2]) spawn(rx, 2);
+  // Ausbreitung: Breitensuche läuft durch die schon gefärbte Fläche und sammelt deren blaue Randzellen.
+  // Bewertet wird nach Luftlinie zum Aufprallpunkt plus Zufall (rund und ausgefranst statt Rautenkanten),
+  // mit leichtem Zug nach unten. Kontakt hält die ganze berührte Farbfläche frisch.
+  const absorb = (start, c) => {
+    stamp++; let h = 0, tl = 0; queue[tl++] = start; visited[start] = stamp;
+    const cand = [], sx = start % cols, sy = (start / cols) | 0;
+    while (h < tl) {
+      const i = queue[h++];
+      if (!paint[i]) {                                     // blaue Randzelle: Kandidat, nicht weitersuchen
+        const x = i % cols, y = (i / cols) | 0;
+        cand.push({i, s:Math.hypot(x - sx, y - sy) + Math.random() * FILL_JITTER * rs - 0.5 * (y - sy)});
+        continue;
+      }
+      if (paint[i] === c) { ptime[i] = ts; plv[i] = 1; }   // Kontakt: Farbe bleibt erhalten
+      const x = i % cols;
+      for (const nb of [x > 0 ? i - 1 : -1, x < cols - 1 ? i + 1 : -1, i - cols, i + cols]) {
+        if (nb >= 0 && nb < occ.length && ghost[nb] && visited[nb] !== stamp) { visited[nb] = stamp; queue[tl++] = nb; }
+      }
+    }
+    if (!cand.length) return false;                         // alles schon gefärbt
+    cand.sort((p, q) => p.s - q.s);
+    for (let n = 0, m = Math.round(FILL_PER_DROP * rs); n < Math.min(m, cand.length); n++) {
+      const i = cand[n].i; paint[i] = c; plv[i] = 1; ptime[i] = ts;
+    }
+    return true;
+  };
+
+  dropC.fill(0); dropA.fill(0);
+  const put = (x, y, c, a, s) => {                             // Wasserpixel setzen (hellster gewinnt)
+    if (x < 0 || x >= cols || y < 0 || y >= rows) return;
+    const i = y * cols + x;
+    if (a > dropA[i]) { dropC[i] = c; dropA[i] = a; dropS[i] = s; }
+  };
+  drops = drops.filter(p => {
+    const y0 = Math.max(0, Math.floor(p.y));
+    p.v = Math.min(p.vmax, p.v + p.acc * dt);
+    p.y += p.v * dt;
+    p.vx += (Math.random() - .5) * 0.004 * rs * dt;            // leichtes Flattern
+    p.x += p.vx * dt;
+    const px = Math.min(cols - 1, Math.max(0, Math.round(p.x)));
+    const y1 = Math.min(rows - 1, Math.floor(p.y));
+    for (let yy = y0; yy <= y1; yy++) {                        // jede durchquerte Zelle prüfen
+      const i = yy * cols + px;
+      if (ghost[i]) {                                          // Silhouette (auch transparent) fängt Tropfen
+        lastContact[p.c] = ts;
+        if (!p.pass) { if (absorb(i, p.c)) return false; p.pass = true; }
+      } else p.pass = false;                                   // außerhalb der Silhouette wieder fangbar
+    }
+    if (p.y >= rows) {                                         // Aufprall unten: etwas Gischt
+      if (Math.random() < 0.6) for (let k = 0; k < 1 + (Math.random() * 3 | 0); k++)
+        splashes.push({x:px, y:rows - 1, vx:(Math.random() - .5) * 0.5 * rs, vy:-(0.15 + Math.random() * 0.45) * rs, c:p.c, life:1});
+      return false;
+    }
+    // Kopf plus Schliere, je schneller desto länger
+    const yi = Math.floor(p.y), len = 1 + Math.round(p.v / rs * 3);
+    for (let k = 0; k <= len; k++) put(px, yi - k, p.c, 255 * p.shade * (1 - k / (len + 1)) ** 1.3, p.shade);
+    return true;
+  });
+  splashes = splashes.filter(s => {
+    s.vy += 0.04 * rs * dt; s.x += s.vx * dt; s.y += s.vy * dt; s.life -= 0.04 * dt;
+    if (s.life <= 0 || s.y >= rows) return false;
+    put(Math.round(s.x), Math.floor(s.y), s.c, 170 * s.life, 0.9);
+    return true;
+  });
+
+  // Geister-Silhouette: zeigt die aktuelle Silhouette immer leicht transparent an
+  const gTarget = GHOST;                            // transparente Silhouette ist immer sichtbar
+  ghostA += (gTarget - ghostA) * 0.08 * dt;
+  const d = img.data, r = col.r, g = col.g, bl = col.b;
+  for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+    const j = i * 4;
+    // Rand (1) = 50 %, Innenfläche (2) = 100 %; fallende Pixel liegen vorn und sind leicht abgedunkelt
+    if (dropC[i]) {                               // Wasserfall ganz vorn
+      const P = PAINT[dropC[i]], s = dropS[i];
+      d[j] = P[0] * s; d[j+1] = P[1] * s; d[j+2] = P[2] * s; d[j+3] = dropA[i];
+    } else if (fall[i]) {
+      const P = fpaint[i] ? PAINT[fpaint[i]] : [r, g, bl];
+      d[j] = P[0] * FALL_TINT; d[j+1] = P[1] * FALL_TINT; d[j+2] = P[2] * FALL_TINT; d[j+3] = fall[i] === 1 ? 128 : 255;
+    } else {
+      // transparente Silhouette: eingefärbte Stellen deutlicher sichtbar
+      const ga = paint[i] ? Math.max(ghostA, PAINT_GHOST * plv[i]) : ghostA;
+      const a = occ[i] === 1 ? 128 : occ[i] ? 255 : ghost[i] ? ga * (ghost[i] === 1 ? 128 : 255) : 0;
+      if ((occ[i] || ghost[i]) && paint[i]) {                     // Mischung Wasserfallfarbe -> Grundfarbe beim Verblassen
+        const P = PAINT[paint[i]], m = plv[i];
+        d[j] = r + (P[0] - r) * m; d[j+1] = g + (P[1] - g) * m; d[j+2] = bl + (P[2] - bl) * m;
+      } else { d[j] = r; d[j+1] = g; d[j+2] = bl; }
+      d[j+3] = a;
+      // feiner Dunst hinter den Wasserfällen, unten etwas dichter
+      if (!a) for (const side of [1, 2]) {
+        if (!wfOn[side]) continue;
+        const x0 = side === 1 ? lx : rx, m = Math.abs(x + .5 - (x0 + wf / 2)) / (wf * 0.9);
+        if (m >= 1) continue;
+        const P = PAINT[side], fy = y / rows;
+        const mist = (1 - m * m) * (10 + 26 * fy * fy) * (0.8 + 0.2 * Math.sin(ts * 0.004 + y * 0.35 + x));
+        d[j] = P[0]; d[j+1] = P[1]; d[j+2] = P[2]; d[j+3] = mist;
+      }
+      if (!occ[i] && menuA > 0.02) {                // Farbmenü liegt hinter der Silhouette
+        const hit = ringAt(x + .5, y + .5, false);
+        if (hit) {
+          const [side, tt] = hit, pc = menuColor(side, tt);
+          const near = sel[side] >= 0 && Math.abs(sel[side] - tt) < 0.03;   // gewählte Stelle hervorheben
+          d[j] = pc[0]; d[j+1] = pc[1]; d[j+2] = pc[2];
+          d[j+3] = menuA * (near ? 255 : 170);
+        }
+      }
+    }
+  }
+  // ---------- Weißes Leuchten ----------
+  const gOn = glowing(ts) ? 1 : 0;
+  glow += (gOn - glow) * (gOn > glow ? 0.15 : 0.03) * dt;     // schnell an, langsam aus
+  if (glow > 0.01) {
+    if (!hb || hb.length !== occ.length) { hb = new Float32Array(occ.length); hb2 = new Float32Array(occ.length); }
+    for (let i = 0; i < occ.length; i++) hb[i] = occ[i] || fall[i] ? 1 : 0;
+    const R = Math.max(2, Math.round(cols / 50)), norm = 1 / (2 * R + 1);
+    for (let y = 0; y < rows; y++) {                            // Weichzeichnen waagerecht …
+      let s = 0; const o = y * cols;
+      for (let x = -R; x < cols; x++) {
+        if (x + R < cols) s += hb[o + x + R];
+        if (x - R - 1 >= 0) s -= hb[o + x - R - 1];
+        if (x >= 0) hb2[o + x] = s * norm;
+      }
+    }
+    for (let x = 0; x < cols; x++) {                            // … und senkrecht
+      let s = 0;
+      for (let y = -R; y < rows; y++) {
+        if (y + R < rows) s += hb2[(y + R) * cols + x];
+        if (y - R - 1 >= 0) s -= hb2[(y - R - 1) * cols + x];
+        if (y >= 0) hb[y * cols + x] = s * norm;
+      }
+    }
+    for (let i = 0, j = 0; i < occ.length; i++, j += 4) {
+      if (dropC[i]) continue;
+      if (occ[i] || fall[i]) {                                  // Silhouette selbst wird weiß
+        d[j] += (255 - d[j]) * glow; d[j+1] += (255 - d[j+1]) * glow; d[j+2] += (255 - d[j+2]) * glow;
+      } else {                                                  // weicher Schein drumherum
+        const ha = Math.min(1, hb[i] * 1.6) * glow * 200;
+        if (ha > d[j+3]) { d[j] = d[j+1] = d[j+2] = 255; d[j+3] = ha; }
+      }
+    }
+  }
+
+  // Funken: warten ggf. auf ihren Start, fliegen dann beschleunigt; Explosionsfunken landen und verglühen
+  sparks = sparks.filter(s => {
+    if (ts >= s.start) {
+      if (!s.landed) {
+        s.vx += s.ax * dt; s.vy += s.ay * dt;
+        if (s.land) s.vx *= Math.pow(0.99, dt);
+        s.x += s.vx * dt; s.y += s.vy * dt;
+        if (s.land && s.y >= rows - 1) { s.y = rows - 1; s.landed = true; s.vx *= 0.3; }
+      } else { s.x += s.vx * dt; s.vx *= Math.pow(0.85, dt); s.life -= 0.012 * dt; }
+    }
+    if (s.x < 0 || s.x >= cols || s.life <= 0 || s.y >= rows) return false;
+    if (!s.land && s.y < 0) return false;                       // oben aus dem Bild verschwunden
+    if (s.y >= 0) {
+      const j = (Math.floor(s.y) * cols + Math.floor(s.x)) * 4;
+      d[j] = s.c[0]; d[j+1] = s.c[1]; d[j+2] = s.c[2]; d[j+3] = s.a * Math.min(1, s.life);
+    }
+    return true;
+  });
+  gctx.putImageData(img, 0, 0);
+
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(grid, 0, 0, W, H);
+}
+</script>
+</body>
+</html>
