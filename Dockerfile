@@ -17,6 +17,7 @@ COPY sites/hdengine.io/ /var/www/hdengine.io/
 COPY sites/parking/ /var/www/parking/
 COPY sites/holyx.io/ /var/www/holyx.io/
 COPY sites/tagmanagerserver.com/ /var/www/tagmanagerserver.com/
+COPY sites/games/ /var/www/games/
 
 RUN chown -R www-data:www-data /var/www/
 

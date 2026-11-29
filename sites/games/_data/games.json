@@ -1,0 +1,50 @@
+[
+    {
+        "slug": "landformer",
+        "title": "Landformer",
+        "description": "",
+        "icon": "🏔️",
+        "color": "#4f9d69",
+        "source": "https://claude.ai/artifact/AyWoXxRuhaxD7oJEoHx4CW"
+    },
+    {
+        "slug": "hamster-kaefig",
+        "title": "Hamster-Käfig",
+        "description": "Gemütliches Aufzuchtspiel: Hamster füttern, einkleiden und den Käfig mit Spielgeräten einrichten – mit Babygehege und Adventskalender.",
+        "icon": "🐹",
+        "color": "#f2a24e",
+        "source": "https://claude.ai/artifact/7gw3sW9TRmjBLLQM1tPdvk"
+    },
+    {
+        "slug": "scrap-runner",
+        "title": "Scrap Runner",
+        "description": "Pixel-Runner: Metall, Energie und Technik sammeln, in der Werkstatt Fahrzeuge bauen und verschmelzen – über Straße, Dschungel, Meer, Wolken und Tiefsee.",
+        "icon": "🔧",
+        "color": "#ffc83d",
+        "source": "https://claude.ai/artifact/BWHq9R2QDxifYLv5QNP3ah"
+    },
+    {
+        "slug": "spiel-4",
+        "title": "Spiel 4",
+        "description": "",
+        "icon": "🎮",
+        "color": "#a66be0",
+        "source": "https://claude.ai/public/artifacts/7c6cb1ae-5bf0-4f53-8655-040b88967ac3"
+    },
+    {
+        "slug": "mech-runner",
+        "title": "Mech Runner",
+        "description": "3D-Arcade-Runner mit Mech: springen, ducken, Laser abfeuern, Zellen sammeln und den Mech in der Werkstatt aufrüsten.",
+        "icon": "🤖",
+        "color": "#3ee0ff",
+        "source": "https://claude.ai/artifact/3uu9LDvbfYFsrwjq4xvsEW"
+    },
+    {
+        "slug": "klang-silhouette",
+        "title": "Klang-Silhouette",
+        "description": "",
+        "icon": "🎵",
+        "color": "#ff6fae",
+        "source": "https://claude.ai/artifact/JbGrNU19rDKfVqx8edyfYt"
+    }
+]

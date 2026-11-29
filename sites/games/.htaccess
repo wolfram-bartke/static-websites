@@ -1,0 +1,14 @@
+DirectoryIndex index.php
+
+# Uploads von Spiel-HTML-Dateien (Artefakte koennen mehrere MB gross sein)
+<IfModule mod_php.c>
+    php_value upload_max_filesize 16M
+    php_value post_max_size 20M
+</IfModule>
+
+# Spiele sollen nach "Neu laden" sofort aktuell sein
+<IfModule mod_headers.c>
+    <FilesMatch "\.html$">
+        Header set Cache-Control "no-cache"
+    </FilesMatch>
+</IfModule>
