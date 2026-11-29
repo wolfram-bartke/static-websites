@@ -94,6 +94,7 @@
 <div id="cue" class="title"></div>
 <video id="cam" class="hidden" playsinline muted></video>
 <div id="tools">
+  <button class="small hidden" id="btnPause">⏸ Pause</button>
   <button class="small" id="btnFs">⛶ Vollbild</button>
   <button class="small" id="btnMute">🔊 Ton</button>
   <button class="small" id="btnGfx">✨ Grafik</button>
@@ -137,6 +138,17 @@
 
 <!-- Countdown -->
 <div id="countdown" class="overlay hidden"><div id="count" class="title">3</div></div>
+
+<!-- Pause -->
+<div id="pause" class="overlay hidden">
+  <h2 class="title">Pause</h2>
+  <div class="row">
+    <button id="btnResume">▶ Weiter</button>
+    <button id="btnRestart" class="sec">↻ Neu starten</button>
+    <button id="btnPauseMenu" class="sec">🏠 Hauptmenü</button>
+  </div>
+  <p class="hint">Tipp: Mit Esc oder P pausierst du jederzeit.</p>
+</div>
 
 <!-- Ende -->
 <div id="end" class="overlay hidden">
@@ -261,9 +273,10 @@ function outlineMat(w) {
   m.customProgramCacheKey = () => 'outline' + w;
   return m;
 }
-const OL = LITE ? null : { thin: outlineMat(0.03), thick: outlineMat(0.07) };
+const OUTLINES = false;                  // schwarze Comic-Ränder: aus (auf true setzen, um sie wieder zu zeigen)
+const OL = LITE || !OUTLINES ? null : { thin: outlineMat(0.03), thick: outlineMat(0.07) };
 function ol(root, thick) {
-  if (LITE) return root;
+  if (!OL) return root;
   const list = [];
   root.traverse(o => { if (o.isMesh && !o.userData.ol && o.material.isMeshToonMaterial && !/Circle|Plane|Shape/.test(o.geometry.type)) list.push(o); });
   for (const m of list) { const o = new THREE.Mesh(m.geometry, thick ? OL.thick : OL.thin); o.userData.ol = true; m.add(o); }
@@ -818,7 +831,7 @@ const ctl = { lane: 0, duck: false, jumpQ: false, duckUntil: 0 };
 let mode = 'keys';                       // 'keys' | 'cam' | 'auto'
 
 window.addEventListener('keydown', e => {
-  if (state !== 'play' || mode === 'auto') return;
+  if (state !== 'play' || mode === 'auto' || paused) return;
   if (e.code === 'ArrowLeft' || e.code === 'KeyA') ctl.lane = Math.max(-1, ctl.lane - 1);
   else if (e.code === 'ArrowRight' || e.code === 'KeyD') ctl.lane = Math.min(1, ctl.lane + 1);
   else if (e.code === 'ArrowUp' || e.code === 'Space' || e.code === 'KeyW') { if (!e.repeat) ctl.jumpQ = true; }
@@ -830,7 +843,7 @@ window.addEventListener('keyup', e => { if (mode !== 'cam' && (e.code === 'Arrow
 let tStart = null;
 canvas.addEventListener('touchstart', e => { tStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }; }, { passive: true });
 canvas.addEventListener('touchend', e => {
-  if (!tStart || state !== 'play' || mode !== 'keys') return;
+  if (!tStart || state !== 'play' || mode !== 'keys' || paused) return;
   const dx = e.changedTouches[0].clientX - tStart.x, dy = e.changedTouches[0].clientY - tStart.y;
   if (Math.max(Math.abs(dx), Math.abs(dy)) < 30) return;
   if (Math.abs(dx) > Math.abs(dy)) ctl.lane = Math.max(-1, Math.min(1, ctl.lane + Math.sign(dx)));
@@ -997,7 +1010,7 @@ const blades = [0x35e8ff, 0xff3fa4, 0xffd23a].map(col => {
 });
 function bladeSample(b, x, y) {
   const now = performance.now();
-  if (b.active && now - b.t < 250 && state === 'fruit') {
+  if (b.active && now - b.t < 250 && state === 'fruit' && !paused) {
     const dx = x - b.x, dy = y - b.y, d = Math.hypot(dx, dy), sp = d / Math.max((now - b.t) / 1000, 0.008);
     if (sp > 2.5 && d > 0.05) for (const g of F.list.slice())
       if (segDist(g.position.x, g.position.y, b.x, b.y, x, y) < g.userData.r + 0.35) sliceFruit(g, dx, dy);
@@ -1060,10 +1073,17 @@ $('btnGame').addEventListener('click', () => {
 });
 
 /* ------------------------------------------------------------- Spielablauf */
-let state = 'menu';                       // menu | calib | count | play | end
+let state = 'menu';                       // menu | calib | count | play | fruit | end
+let paused = false, countIv = null;
+const running = () => state === 'play' || state === 'fruit';
+function setPaused(v) {
+  if (v === paused || (v && !running())) return;
+  paused = v; show(v ? 'pause' : null);
+  if (v) stopMusic(); else startMusic();
+}
 const game = { time: 180, dur: 180, elapsed: 0, score: 0, stars: 0, ok: 0, total: 0, combo: 0, speed: 13, spawnT: 0, n: 0, energy: 60 };
 const ninja = { x: 0, y: 0, vy: 0, grounded: true, duck: 0, run: 0, hitT: 0 };
-const show = id => { for (const o of ['menu', 'calib', 'countdown', 'end']) $(o).classList.toggle('hidden', o !== id); };
+const show = id => { for (const o of ['menu', 'calib', 'countdown', 'end', 'pause']) $(o).classList.toggle('hidden', o !== id); };
 
 function resetGame() {
   clearField(); clearFruits();
@@ -1088,15 +1108,16 @@ function startCountdown() {
   resetGame();
   state = 'count'; show('countdown'); $('hud').classList.remove('hidden'); $('time').classList.remove('hidden');
   let n = 3; $('count').textContent = n; sfx.beep();
-  const iv = setInterval(() => {
+  clearInterval(countIv);
+  const iv = countIv = setInterval(() => {
     n--;
     if (n > 0) { $('count').textContent = n; sfx.beep(); }
     else if (n === 0) { $('count').textContent = 'LOS!'; sfx.go(); }
-    else { clearInterval(iv); show(null); state = gameType === 'fruit' ? 'fruit' : 'play'; startMusic(); }
+    else { clearInterval(iv); show(null); state = gameType === 'fruit' ? 'fruit' : 'play'; $('btnPause').classList.remove('hidden'); startMusic(); }
   }, 800);
 }
 async function begin(m) {
-  mode = m; audio();
+  mode = m; audio(); paused = false; $('btnPause').classList.add('hidden');
   game.dur = parseInt($('dur').value, 10);
   video.classList.toggle('hidden', m !== 'cam');
   if (m !== 'cam') return startCountdown();
@@ -1114,7 +1135,7 @@ async function begin(m) {
 }
 function endGame() {
   const fr = state === 'fruit';
-  state = 'end'; stopMusic(); setCue(''); clearFruits();
+  state = 'end'; paused = false; $('btnPause').classList.add('hidden'); stopMusic(); setCue(''); clearFruits();
   $('eStarsL').textContent = fr ? 'Früchte geschnitten' : 'Münzen gesammelt';
   $('eObsL').textContent = fr ? 'Getroffen' : 'Hindernisse gemeistert';
   $('eScore').textContent = game.score; $('eStars').textContent = game.stars;
@@ -1124,7 +1145,8 @@ function endGame() {
   show('end'); sfx.go();
 }
 function toMenu() {
-  state = 'menu'; stopMusic(); clearField(); clearFruits(); setCue(''); show('menu');
+  state = 'menu'; paused = false; clearInterval(countIv); $('btnPause').classList.add('hidden');
+  stopMusic(); clearField(); clearFruits(); setCue(''); show('menu');
   $('hud').classList.add('hidden'); $('time').classList.add('hidden'); $('combo').textContent = ''; video.classList.add('hidden');
 }
 
@@ -1134,6 +1156,16 @@ $('btnKeys').addEventListener('click', () => begin('keys'));
 $('btnAgain').addEventListener('click', () => begin(mode));
 $('btnMenu').addEventListener('click', toMenu);
 $('btnCalibBack').addEventListener('click', toMenu);
+$('btnPause').addEventListener('click', () => setPaused(true));
+$('btnResume').addEventListener('click', () => setPaused(false));
+$('btnRestart').addEventListener('click', () => begin(mode));
+$('btnPauseMenu').addEventListener('click', toMenu);
+window.addEventListener('keydown', e => {
+  if (e.code !== 'Escape' && e.code !== 'KeyP') return;
+  if (running()) setPaused(!paused);
+  else if (state === 'count' && e.code === 'Escape') toMenu();
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden) setPaused(true); });   // Tab gewechselt: automatisch pausieren
 
 const CUES = { fruit: '🍉 SCHNEIDEN!', jump: '⬆ SPRING!', duck: '⬇ DUCKEN!', '-1': '⬅ LINKS!', '0': '● MITTE!', '1': 'RECHTS! ➡' };
 let cueKey = '';
@@ -1216,12 +1248,12 @@ const clock = new THREE.Clock();
 let lookY = 1.5, fpsN = 0, fpsT = 0;
 function frame() {
   requestAnimationFrame(frame);
-  const rawDt = clock.getDelta(), dt = Math.min(rawDt, 0.05);
+  const rawDt = clock.getDelta(), dt = paused ? 0 : Math.min(rawDt, 0.05);
   const t = clock.elapsedTime;
   const fruitView = gameType === 'fruit' && state !== 'menu' && state !== 'calib';
   const speed = fruitView ? 2.5 : state === 'play' ? game.speed : state === 'end' ? 3 : 7;
 
-  if (mode === 'cam' && (state === 'calib' || state === 'play' || state === 'fruit')) readPose(dt);
+  if (mode === 'cam' && !paused && (state === 'calib' || state === 'play' || state === 'fruit')) readPose(dt);
   if (state === 'calib') {
     $('calibBar').style.width = Math.min(100, pose.calibT / 1.5 * 100) + '%';
     if (pose.base && gameType === 'run') startCountdown();
